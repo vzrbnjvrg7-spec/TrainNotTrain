@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>TrainNotTrain</title>
+<style>
+/* ... existing styles ... */
+#noiseProfile { background: #161c23; border-radius: 10px; padding: 10px; margin-bottom: 8px; }
+#noiseProfile h3 { font-size: 14px; color: #9fb0c0; margin: 0 0 8px 0; text-transform: uppercase; }
+.noise-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #232c36; }
+.noise-row:last-child { border-bottom: none; }
+.noise-info { flex: 1; font-size: 13px; }
+.noise-label { background: transparent; border: 1px solid #3a4756; color: #fff; border-radius: 4px; padding: 2px 4px; font-size: 12px; width: 80px; }
+.noise-spark { width: 100px; height: 30px; background: #0b0e12; border-radius: 4px; }
+.btn-rm { background: #4a1a1a; font-size: 11px; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <button id="startBtn">Start</button>
+    <h1>TrainNotTrain</h1>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+  <div id="statusBar" class="st-idle">press Start (mic permission needed)</div>
+  <div id="countRow">Train count: 0</div>
+  <div id="suspectRow">suspected: —</div>
+  <div id="banner"></div>
+  <canvas id="wave" width="700" height="130"></canvas>
+  <table id="detailTable">
+    <tr><td class="k">STATE</td><td id="dState">idle</td></tr>
+    <tr><td class="k">HITS</td><td id="dHits">0 (streak 0 / 20 s)</td></tr>
+    <tr><td class="k">SUSPECTED</td><td id="dSuspect">—</td></tr>
+    <tr><td class="k">TREND</td><td id="dTrend">no history yet (needs 4+ logged cycles at similar times)</td></tr>
+    <tr><td class="k">NOISE FLOOR</td><td id="dFloor">— dBFS (initial −60)</td></tr>
+    <tr><td class="k">STATIONARY</td><td id="dStationary">none detected</td></tr>
+  </table>
+  <div id="noiseProfile">
+    <h3>Noise Management</h3>
+    <div id="noiseList"></div>
+  </div>
+  <table id="histTable">
+    <thead><tr><th>TIME</th><th>P/D</th><th>LEVEL</th><th>TONE</th><th>NOTE</th></tr></thead>
+    <tbody id="histBody"></tbody>
+  </table>
+  <details id="lastCycleBox">
+    <summary>last cycle (full text)</summary>
+    <pre id="lastCycleText">—</pre>
+  </details>
+  <div id="saveRow">
+    <button id="saveLogBtn">Save log (.txt)</button>
+    <button id="saveWavBtn" disabled>Save capture (.wav)</button>
+  </div>
+  <div id="foot">60 s capture → analyze → repeat · band 35–400 Hz · hit = 20 s presence (gaps ≤ 2 s) · serve over https or localhost for mic access</div>
+</div>
+<script>
+'use strict';
+// ============================ configuration ==================================
+const CAPTURE_SECONDS = 60.0;        // record this long, stop, analyze, repeat
+const WINDOW_SECONDS = 2.0;          // analysis window length (hit-rule unit)
+const FREQ_LO = 35.0, FREQ_HI = 400.0; // Hz — detection band
+const HIT_SECONDS = 20.0;            // continuous presence needed for a hit
+const MAX_GAP_SECONDS = 2.0;         // absence this long or less does not break
+const NOISE_MARGIN_DB = 10.0;        // present if band level >= floor + margin
+const EXIT_MARGIN_DB = 4.0;          // hysteresis: exit below floor + this
+const NOISE_HISTORY_WINDOWS = 90;    // quiet windows kept for the floor estimate
+const NOISE_PERCENTILE = 10.0;       // floor = this percentile of quiet levels
+const MIN_HISTORY_FOR_FLOOR = 5;     // windows before adaptive floor is used
+const INITIAL_FLOOR_DB = -60.0;      // assumed floor until enough quiet history
+const HISTORY_CYCLES = 10;           // past cycles kept on screen
+const BANNER_REFRESH_S = 5.0;        // hit-banner "x ago" refresh interval (s)
+const TREND_MIN_N = 4;               // min cycles for a trend estimate to show
+const LOG_MAX_LINES = 5000;          // roll the log at this size
+const TREND_MAX_FILES = 5;           // most recent log files the trend may parse
+
+// suspected-source classifier thresholds (first guesses — tune with data)
+const SWEEP_JET_HZ_S = 30.0;         // >= this: fast mover (jet or moto/ATV)
+const SWEEP_PROP_HZ_S = 4.0;         // >= this (and < jet): moderate drift
+const MOTO_LIMAX_DB = -2.0;          // mid-heavy cutoff for motorcycle/ATV
+const MOTO_SPAN_MAX_HZ = 150.0;      // bounded rev span (vs jet doppler span)
+const HELI_TONALITY_DB = -4.0;       // >= this: tonal enough to be a rotor
+const HELI_LOWMID_DB = 6.0;          // >= this: low-heavy enough to be a rotor
+const TRUCK_MAX_S = 10.0;            // shorter than this: truck, not train
+const TRAIN_LOWMID_DB = 10.0;        // >= this (or unknown): low-heavy train-like
+
+const SUSPECT_ORDER = ['jet', 'prop plane', 'helicopter', 'truck',
+                       'motorcycle/ATV', 'other'];
+const SUSPECT_LABELS = { jet: 'jet', 'prop plane': 'prop', helicopter: 'heli',
+                         truck: 'truck', 'motorcycle/ATV': 'moto', other: 'other' };
+
+// stationary-tone exclusion (NEW in the web port; not yet in the Python app):
+// a tone present at ~constant level for many windows (appliance hum, e.g. the
+// freezer) is excluded from band power so it cannot trigger presence/hits.
+const STATIONARY_MIN_WINDOWS = 15;   // ~30 s of consistent tone to confirm
+const STATIONARY_MAX_STD_DB = 2.5;   // level std (dB) for "stationary"
+const STATIONARY_LOST_WINDOWS = 10;  // unconfirm after this many absent windows
+const STATIONARY_EXCLUDE_HZ = 2.0;   // exclude bins within ±this of a tone
+const STATIONARY_TOP_PEAKS = 3;      // candidate peaks tracked per window
+
+// ============================ pure DSP (testable) ============================
+function nextPow2(n) { let p = 1; while (p < n) p <<= 1; return p; }
+
+function fft(re, im) {
+  // in-place iterative radix-2 Cooley-Tukey; re/im same length, power of 2
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, half = len >> 1;
+    const wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < half; k++) {
+        const a = i + k, b = a + half;
+        const vr = re[b] * cr - im[b] * ci;
+        const vi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - vr; im[b] = im[a] - vi;
+        re[a] += vr; im[a] += vi;
+        const nr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+
+function percentile(arr, p) {
+  // linear interpolation between closest ranks (numpy default)
+  if (!arr.length) return NaN;
+  const a = arr.slice().sort((x, y) => x - y);
+  const idx = (p / 100.0) * (a.length - 1);
+  const lo = Math.floor(idx), hi = Math.ceil(idx);
+  return a[lo] + (a[hi] - a[lo]) * (idx - lo);
+}
+
+function median(arr) {
+  if (!arr.length) return null;
+  const a = arr.slice().sort((x, y) => x - y);
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2.0;
+}
+
+// Per-window FFT band analysis. Mirrors the Python window_levels() exactly:
+// same Hann + coherent-gain compensation, same P = |X|^2 normalization (the
+// zero-pad to a power of two is compensated so band sums match numpy's),
+// same dBFS convention, same per-window tone / low-mid / tonality features.
+// `tracker` (optional StationaryTracker) excludes confirmed stationary tones
+// from the band power used for LEVELS only; tone tracking stays on raw.
+function windowLevels(x, sampleRate, tracker) {
+  const win = Math.round(WINDOW_SECONDS * sampleRate);
+  if (x.length < win) throw new Error('capture too short to analyze');
+  const N = nextPow2(win);
+  const hann = new Float64Array(win);
+  let hsum = 0;
+  for (let i = 0; i < win; i++) {
+    hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (win - 1));
+    hsum += hann[i];
+  }
+  const gain = win / hsum;                 // 1/hann.mean()
+  const nBins = N / 2 + 1;
+  const freqs = new Float64Array(nBins);
+  for (let k = 0; k < nBins; k++) freqs[k] = k * sampleRate / N;
+  const bandIdx = [], loIdx = [], midIdx = [];
+  for (let k = 0; k < nBins; k++) {
+    const f = freqs[k];
+    if (f >= FREQ_LO && f <= FREQ_HI) bandIdx.push(k);
+    if (f >= 35.0 && f <= 100.0) loIdx.push(k);
+    if (f >= 400.0 && f <= 2000.0) midIdx.push(k);
+  }
+
+  const re = new Float64Array(N), im = new Float64Array(N);
+  const pBand = new Float64Array(bandIdx.length);
+  const norm = N * win;                    // see P normalization note above
+  const levels = [], tStarts = [], toneHz = [];
+  const lowMidDb = [], tonalityDb = [];
+
+  for (let off = 0; off + win <= x.length; off += win) {
+    re.fill(0); im.fill(0);
+    for (let i = 0; i < win; i++) re[i] = x[off + i] * hann[i] * gain;
+    fft(re, im);
+    let total = 0, pmax = 0, kmaxJ = -1;
+    for (let j = 0; j < bandIdx.length; j++) {
+      const k = bandIdx[j];
+      const p = (re[k] * re[k] + im[k] * im[k]) / norm;
+      pBand[j] = p;
+      total += p;
+      if (p > pmax) { pmax = p; kmaxJ = j; }
+    }
+    // stationary-tone exclusion: drop bins near confirmed tones from the
+    // level only (the freezer must not push presence above the floor)
+    let totalExcl = total;
+    if (tracker && tracker.confirmed.length) {
+      totalExcl = 0;
+      for (let j = 0; j < bandIdx.length; j++) {
+        const f = freqs[bandIdx[j]];
+        let excl = false;
+        for (let c = 0; c < tracker.confirmed.length; c++) {
+          if (Math.abs(f - tracker.confirmed[c]) <= STATIONARY_EXCLUDE_HZ) {
+            excl = true; break;
+          }
+        }
+        if (!excl) totalExcl += pBand[j];
+      }
+    }
+    const rms = Math.sqrt(2.0 * totalExcl);
+    levels.push(rms > 0 ? 10.0 * Math.log10(2.0 * totalExcl) : -Infinity);
+    tStarts.push(off / sampleRate);
+    toneHz.push(pmax > 0 ? freqs[bandIdx[kmaxJ]] : null);
+    if (pmax > 0 && total > 0) tonalityDb.push(10.0 * Math.log10(pmax / total));
+    else tonalityDb.push(null);
+    let loE = 0, midE = 0;
+    for (let j = 0; j < loIdx.length; j++) {
+      const k = loIdx[j];
+      loE += (re[k] * re[k] + im[k] * im[k]) / norm;
+    }
+    for (let j = 0; j < midIdx.length; j++) {
+      const k = midIdx[j];
+      midE += (re[k] * re[k] + im[k] * im[k]) / norm;
+    }
+    lowMidDb.push(loE > 0 && midE > 0 ? 10.0 * Math.log10(loE / midE) : null);
+    // feed raw top peaks to the stationary tracker (tone tracking continues
+    // on the un-excluded spectrum)
+    if (tracker) tracker.observe(freqs, bandIdx, pBand);
+  }
+
+  // whole-file spectrum for "interesting" notes (peak frequencies)
+  const Nf = nextPow2(x.length);
+  const reF = new Float32Array(Nf), imF = new Float32Array(Nf);
+  const hannF = new Float32Array(x.length);
+  let hfSum = 0;
+  for (let i = 0; i < x.length; i++) {
+    hannF[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (x.length - 1));
+    hfSum += hannF[i];
+  }
+  const fGain = x.length / hfSum;
+  for (let i = 0; i < x.length; i++) reF[i] = x[i] * hannF[i] * fGain;
+  fft(reF, imF);
+  const nBinsF = Nf / 2 + 1;
+  const mag = new Float64Array(nBinsF);
+  for (let k = 0; k < nBinsF; k++) {
+    mag[k] = Math.sqrt(reF[k] * reF[k] + imF[k] * imF[k]);
+  }
+  mag[0] = 0.0;                            // ignore DC
+  let kAll = 0, m2max = 0, kBand = -1;
+  for (let k = 1; k < nBinsF; k++) {
+    if (mag[k] > mag[kAll]) kAll = k;
+    const f = k * sampleRate / Nf;
+    if (f >= FREQ_LO && f <= FREQ_HI && mag[k] > m2max) {
+      m2max = mag[k]; kBand = k;
+    }
+  }
+  const binDbfs = function (k) {           // level if all energy were in bin k
+    const rms = Math.SQRT2 * mag[k] / x.length;
+    return rms > 0 ? 20.0 * Math.log10(rms) : -Infinity;
+  };
+  const finiteTon = tonalityDb.filter(function (v) { return v !== null; });
+  const features = {
+    sample_rate: sampleRate,
+    channels: 1,
+    channel_corr: null,
+    duration_s: x.length / sampleRate,
+    overall_peak_hz: kAll * sampleRate / Nf,
+    overall_peak_dbfs: binDbfs(kAll),
+    band_peak_hz: kBand >= 0 ? kBand * sampleRate / Nf : null,
+    band_peak_dbfs: kBand >= 0 ? binDbfs(kBand) : -Infinity,
+    tonality_med_db: finiteTon.length ? median(finiteTon) : null,
+  };
+  return { levels: levels, tStarts: tStarts, toneHz: toneHz,
+           lowMidDb: lowMidDb, tonalityDb: tonalityDb, features: features };
+}
+
+// Doppler/spectral features over the PRESENT windows of one cycle. Mirrors
+// Python _event_features(). Trains: slow tone drift, long duration, low-heavy.
+// Planes: fast tone sweep, short sharp events. Returns null if too few
+// present windows to measure.
+function eventFeatures(flags, tStarts, toneHz, lowMidDb, tonalityDb) {
+  const idx = [];
+  for (let i = 0; i < flags.length; i++) if (flags[i]) idx.push(i);
+  const tones = [];
+  for (let n = 0; n < idx.length; n++) {
+    const i = idx[n];
+    if (toneHz[i] !== null) tones.push([tStarts[i], toneHz[i]]);
+  }
+  if (tones.length < 2) return null;
+  let sweep = 0.0;
+  for (let i = 0; i + 1 < tones.length; i++) {
+    const dt = tones[i + 1][0] - tones[i][0];
+    if (dt > 0) {
+      sweep = Math.max(sweep, Math.abs(tones[i + 1][1] - tones[i][1]) / dt);
+    }
+  }
+  const ratios = [], tons = [], toneVals = [];
+  for (let n = 0; n < idx.length; n++) {
+    const i = idx[n];
+    if (lowMidDb[i] !== null) ratios.push(lowMidDb[i]);
+    if (tonalityDb[i] !== null) tons.push(tonalityDb[i]);
+  }
+  for (let n = 0; n < tones.length; n++) toneVals.push(tones[n][1]);
+  let lo = Infinity, hi = -Infinity;
+  for (let n = 0; n < toneVals.length; n++) {
+    if (toneVals[n] < lo) lo = toneVals[n];
+    if (toneVals[n] > hi) hi = toneVals[n];
+  }
+  let sum = 0;
+  for (let n = 0; n < ratios.length; n++) sum += ratios[n];
+  return {
+    tone_start_hz: tones[0][1],
+    tone_max_hz: hi,
+    tone_end_hz: tones[tones.length - 1][1],
+    tone_span_hz: hi - lo,                 // total travel across the pass
+    max_sweep_hz_per_s: sweep,
+    low_mid_db: ratios.length ? sum / ratios.length : null,
+    tonality_med_db: median(tons),         // over PRESENT windows (event-level)
+    duration_s: idx.length * WINDOW_SECONDS,
+  };
+}
+
+// Rough source guess from doppler + spectral features. Mirrors Python
+// _classify_event() (thresholds are first guesses — tune after real data).
+function classifyEvent(evf) {
+  if (evf === null || evf === undefined) return null;
+  const sweep = evf.max_sweep_hz_per_s;
+  const lm = evf.low_mid_db;
+  const ton = evf.tonality_med_db;
+  const span = evf.tone_span_hz;
+  const dur = evf.duration_s;
+
+  function heliLike() {
+    // governor-stable rotor: very tonal + low-heavy in-band harmonics
+    if (ton === null || lm === null) return false;
+    return ton >= HELI_TONALITY_DB && lm >= HELI_LOWMID_DB;
+  }
+
+  if (sweep >= SWEEP_JET_HZ_S) {
+    // fast mover: jet (big doppler span) or motorcycle/ATV revs
+    if (lm !== null && lm < MOTO_LIMAX_DB && span <= MOTO_SPAN_MAX_HZ) {
+      return 'motorcycle/ATV';
+    }
+    return 'jet';
+  }
+  if (sweep >= SWEEP_PROP_HZ_S) {
+    // moderate drift: helicopter (tonal + low-heavy) or prop plane
+    if (heliLike()) return 'helicopter';
+    return 'prop plane';
+  }
+  // slow / steady: prop (mid-heavy), helicopter, truck, train, other
+  if (lm !== null && lm < 0.0) return 'prop plane';   // mid-heavy slow drift
+  if (heliLike()) return 'helicopter';                // steady tonal low-heavy
+  if (dur < TRUCK_MAX_S) return 'truck';              // short pass
+  if (lm === null || lm >= TRAIN_LOWMID_DB) return 'train'; // slow + low-heavy
+  return 'other';                                     // interesting, not rest
+}
+
+// ==================== stationary-tone tracker (new in web port) =============
+// Tracks the top in-band peaks per 2 s window. A peak present at a stable
+// level (std <= STATIONARY_MAX_STD_DB) for >= STATIONARY_MIN_WINDOWS windows
+// is confirmed as a stationary tone (appliance hum, e.g. the freezer) and its
+// bins are excluded from band power for level/presence purposes. Unconfirmed
+// after STATIONARY_LOST_WINDOWS absent windows. `events` holds human-readable
+// confirm/lost notes for the log, consumed once per cycle.
+function StationaryTracker() {
+  this.candidates = {};   // rounded-Hz key -> {freq, n, sum, sumSq, absent}
+  this.confirmed = [];    // confirmed tone frequencies (Hz)
+  this.events = [];       // 'confirm N' / 'lost N' since last consume
+}
+StationaryTracker.prototype.observe = function (freqs, bandIdx, pBand) {
+  const top = [];         // [db, freq] of the STATIONARY_TOP_PEAKS peaks
+  for (let j = 0; j < bandIdx.length; j++) {
+    if (pBand[j] <= 0) continue;
+    const db = 10.0 * Math.log10(pBand[j]);
+    let ins = top.length;
+    for (let t = 0; t < top.length; t++) {
+      if (db > top[t][0]) { ins = t; break; }
+    }
+    if (ins < top.length) top.splice(ins, 0, [db, freqs[bandIdx[j]]]);
+    else top.push([db, freqs[bandIdx[j]]]);
+    if (top.length > STATIONARY_TOP_PEAKS) top.pop();
+  }
+  const seen = {};
+  for (let t = 0; t < top.length; t++) {
+    const key = Math.round(top[t][1]);
+    seen[key] = true;
+    let c = this.candidates[key];
+    if (!c) {
+      c = { freq: top[t][1], n: 0, sum: 0, sumSq: 0, absent: 0 };
+      this.candidates[key] = c;
+    }
+    c.freq = top[t][1];
+    c.n += 1; c.absent = 0;
+    c.sum += top[t][0]; c.sumSq += top[t][0] * top[t][0];
+  }
+  for (const key in this.candidates) {
+    const c = this.candidates[key];
+    if (!seen[key]) {
+      c.absent += 1;
+      if (c.absent > STATIONARY_LOST_WINDOWS) delete this.candidates[key];
+    }
+  }
+  const wasConfirmed = {};
+  for (let i = 0; i < this.confirmed.length; i++) {
+    wasConfirmed[Math.round(this.confirmed[i])] = true;
+  }
+  const nowConfirmed = [];
+  for (const key in this.candidates) {
+    const c = this.candidates[key];
+    if (c.n < STATIONARY_MIN_WINDOWS) continue;
+    const mean = c.sum / c.n;
+    if (mean < STATIONARY_MIN_DB) continue;   // too quiet to matter
+    const sd = Math.sqrt(Math.max(0, c.sumSq / c.n - mean * mean));
+    if (sd <= STATIONARY_MAX_STD_DB) nowConfirmed.push(c.freq);
+  }
+  this.events = [];
+  for (let i = 0; i < nowConfirmed.length; i++) {
+    if (!wasConfirmed[Math.round(nowConfirmed[i])]) {
+      this.events.push('confirm ' + Math.round(nowConfirmed[i]));
+    }
+  }
+  for (let i = 0; i < this.confirmed.length; i++) {
+    let still = false;
+    for (let j = 0; j < nowConfirmed.length; j++) {
+      if (Math.round(nowConfirmed[j]) === Math.round(this.confirmed[i])) still = true;
+    }
+    if (!still) this.events.push('lost ' + Math.round(this.confirmed[i]));
+  }
+  this.confirmed = nowConfirmed;
+};
+
+// ============================ log + trend ====================================
+// Log text format is byte-identical to the Python app so logs stay
+// interchangeable with the trend parser: '===== YYYY-MM-DD HH:MM:SS ====='
+// header + a line containing '%d/%d windows present'.
+function parseLogCycles(text) {
+  const cycles = [];
+  if (!text) return cycles;
+  const parts = text.split(/===== (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) =====/);
+  // parts = [pre, stamp1, body1, stamp2, body2, ...]
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const m = /(\d+)\/(\d+) windows present/.exec(parts[i + 1]);
+    if (!m) continue;
+    const dt = new Date(parts[i].replace(' ', 'T'));   // local time, like strptime
+    if (isNaN(dt.getTime())) continue;
+    cycles.push([dt, parseInt(m[1], 10), parseInt(m[2], 10)]);
+  }
+  return cycles;
+}
+
+function wilsonInterval(k, n) {
+  // 95% Wilson score interval for k successes in n trials, or null
+  if (n <= 0) return null;
+  const z = 1.96, p = k / n;
+  const denom = 1 + z * z / n;
+  const center = (p + z * z / (2 * n)) / denom;
+  const half = (z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / denom;
+  return [center, Math.max(0, center - half), Math.min(1, center + half)];
+}
+
+function trainInAreaTrend(cycles, now) {
+  // P(train in area) for the current time of day / day of week. A cycle
+  // counts as 'train in area' if it had any present windows. Falls back from
+  // specific to general buckets until enough cycles: same 3-h bucket +
+  // weekday/weekend, then same 3-h bucket, then all.
+  const active = [];
+  for (let i = 0; i < cycles.length; i++) active.push([cycles[i][0], cycles[i][1] > 0]);
+  if (active.length < TREND_MIN_N) return null;
+  function bucket(dt) {
+    const d = dt.getDay();
+    return [Math.floor(dt.getHours() / 3), d !== 0 && d !== 6];
+  }
+  const hb = Math.floor(now.getHours() / 3);
+  const wd = now.getDay() !== 0 && now.getDay() !== 6;
+  const sels = [
+    ['same time, ' + (wd ? 'weekdays' : 'weekends'),
+     active.filter(function (a) { return bucket(a[0])[0] === hb && bucket(a[0])[1] === wd; })],
+    ['same time, all days',
+     active.filter(function (a) { return bucket(a[0])[0] === hb; })],
+    ['overall', active],
+  ];
+  for (let i = 0; i < sels.length; i++) {
+    const sel = sels[i][1], n = sel.length;
+    if (n < TREND_MIN_N) continue;
+    let k = 0;
+    for (let j = 0; j < sel.length; j++) if (sel[j][1]) k++;
+    const iv = wilsonInterval(k, n);
+    if (iv === null) continue;
+    return Math.round(iv[0] * 100) + '% (95% CI ' + Math.round(iv[1] * 100) +
+           '-' + Math.round(iv[2] * 100) + '%, n=' + n + ', ' + sels[i][0] + ')';
+  }
+  return null;
+}
+
+// In-memory log with rotation at LOG_MAX_LINES, persisted to localStorage
+// (size-guarded). `rotated` is oldest first; the current file is last.
+function LogStore(storage) {
+  this.rotated = [];      // array of text strings, oldest first
+  this.current = '';      // current file text
+  this.storage = storage || null;
+  this.load();
+}
+LogStore.prototype.files = function () {
+  // oldest first: rotated[0] is the 'log.txt' equivalent, current last
+  const out = this.rotated.slice();
+  if (this.current) out.push(this.current);
+  return out;
+};
+LogStore.prototype.append = function (text) {
+  this.current += text;
+  let lines = this.current.split('\n');
+  while (lines.length >= LOG_MAX_LINES) {
+    const chunk = lines.slice(0, LOG_MAX_LINES).join('\n') + '\n';
+    this.rotated.push(chunk);
+    lines = lines.slice(LOG_MAX_LINES);
+  }
+  this.current = lines.join('\n');
+  if (this.rotated.length > TREND_MAX_FILES * 2) {
+    this.rotated.splice(0, this.rotated.length - TREND_MAX_FILES * 2);
+  }
+  this.save();
+};
+LogStore.prototype.save = function () {
+  if (!this.storage) return;
+  let rotated = this.rotated.slice();
+  let current = this.current;
+  for (;;) {
+    try {
+      this.storage.setItem('tnt_log_v1', JSON.stringify({ r: rotated, c: current }));
+      return;
+    } catch (e) {
+      if (!rotated.length && current.length > 2000 * 10) {
+        const lines = current.split('\n');
+        current = lines.slice(-2000).join('\n');
+      } else if (rotated.length) {
+        rotated.shift();   // drop oldest file, retry
+      } else {
+        return;            // quota too small even for a truncated current
+      }
+    }
+  }
+};
+LogStore.prototype.load = function () {
+  if (!this.storage) return;
+  try {
+    const raw = this.storage.getItem('tnt_log_v1');
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    this.rotated = Array.isArray(obj.r) ? obj.r : [];
+    this.current = typeof obj.c === 'string' ? obj.c : '';
+  } catch (e) { /* corrupt storage: start fresh */ }
+};
+
+function trendLine(store) {
+  // 'Train in area now: …' from the log; placeholder until enough history.
+  const files = store.files().slice(-TREND_MAX_FILES);
+  let cycles = [];
+  for (let i = 0; i < files.length; i++) {
+    const c = parseLogCycles(files[i]);
+    for (let j = 0; j < c.length; j++) cycles.push(c[j]);
+  }
+  const res = trainInAreaTrend(cycles, new Date());
+  if (res === null) {
+    return 'train in area now: no history yet (needs ' + TREND_MIN_N +
+           '+ logged cycles at similar times)';
+  }
+  return 'train in area now: ' + res;
+}
+
+function renderNoiseProfile(tracker) {
+  const list = document.getElementById('noiseList');
+  if (!list) return;
+  list.innerHTML = '';
+
+  const keys = Object.keys(tracker.candidates).sort((a, b) => tracker.candidates[b].n - tracker.candidates[a].n);
+  if (!keys.length) {
+    list.innerHTML = '<div style="color:#5c6b7a; font-size:12px; text-align:center;">No candidate tones detected.</div>';
+    return;
+  }
+
+  keys.forEach(key => {
+    const c = tracker.candidates[key];
+    const isConfirmed = tracker.confirmed.includes(parseInt(key));
+    
+    const row = document.createElement('div');
+    row.className = 'noise-row';
+    
+    // Sparkline SVG
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'noise-spark');
+    svg.setAttribute('viewBox', '0 0 100 30');
+    
+    if (c.history.length > 1) {
+      const min = Math.min(...c.history);
+      const max = Math.max(...c.history);
+      const range = max - min || 1;
+      const points = c.history.map((v, i) => 
+        `${(i / 29) * 100},${30 - ((v - min) / range) * 30}`
+      ).join(' ');
+      
+      const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+      poly.setAttribute('points', points);
+      poly.setAttribute('fill', 'none');
+      poly.setAttribute('stroke', isConfirmed ? '#7ee08f' : '#5c6b7a');
+      poly.setAttribute('stroke-width', '1.5');
+      svg.appendChild(poly);
+    }
+
+    row.innerHTML = `
+      <div class="noise-info">
+        <strong>${Math.round(c.freq)} Hz</strong> 
+        <input class="noise-label" value="${c.label}" onchange="updateToneLabel(${key}, this.value)">
+        <span style="font-size:11px; color:${isConfirmed ? '#7ee08f' : '#9fb0c0'}">
+          ${isConfirmed ? 'Confirmed' : 'Candidate'}
+        </span>
+      </div>
+      ${svg.outerHTML}
+      <button class="btn-rm" onclick="removeTone(${key})">Remove</button>
+    `;
+    // Re-insert the actual SVG element because innerHTML escapes it or messes with namespaces
+    row.querySelector('.noise-spark').replaceWith(svg);
+    list.appendChild(row);
+  });
+}
+
+function updateToneLabel(key, val) {
+  window.tntTracker.setLabel(key, val);
+  renderNoiseProfile(window.tntTracker);
+}
+
+function removeTone(key) {
+  window.tntTracker.removeTone(key);
+  renderNoiseProfile(window.tntTracker);
+}
+</script>
+</body>
+</html>
