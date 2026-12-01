@@ -21,12 +21,20 @@
 <div id="app">
   <div id="topbar">
     <button id="startBtn">Start</button>
-    <h1>TrainNotTrain</h1>
+    <h1>TrainNotTrain <span style="font-size:14px; font-weight:400; opacity:0.6; vertical-align:middle; margin-left:8px;">v1.0</span></h1>
     <button id="stopBtn" disabled>Stop</button>
   </div>
   <div id="statusBar" class="st-idle">press Start (mic permission needed)</div>
-  <div id="countRow">Train count: 0</div>
-  <div id="suspectRow">suspected: —</div>
+  
+  <table id="summaryTable">
+    <tr>
+      <td class="k">COUNT</td><td id="countRow" style="text-align:center; font-size:34px; font-weight:700; border:none;">Train count: 0</td>
+    </tr>
+    <tr>
+      <td class="k">SUSPECTED</td><td id="suspectRow" style="font-size:15px; border:none;">suspected: —</td>
+    </tr>
+  </table>
+
   <div id="banner"></div>
   <canvas id="wave" width="700" height="130"></canvas>
   <table id="detailTable">
